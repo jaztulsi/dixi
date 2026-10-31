@@ -48,3 +48,6 @@ export const ACTIVITY = /\b(?:what|which)\s+(?:did|have|had)\s+(?:you|dixi)\s+(?
 /** "Add this to my calendar", "remind me about this tomorrow at 9" (main/calendar.js): read back, then a yes. Check before REMEMBER. */
 export const CAL_ADD = /^(?:please\s+)?(?:(?:add|put|save|stick|pop)\s+(?:this|that|it|these)\s+(?:(?:event|appointment|meeting|date)\s+)?(?:to|on|in|into)\s+(?:my\s+|the\s+)?(?:calendar|reminders?)|save\s+(?:this|that)\s+(?:appointment|event|meeting|date)|remind me (?:about|of) (?:this|that)|(?:make|create|set)\s+(?:me\s+)?(?:a\s+)?reminder\s+(?:for|of|about)\s+(?:this|that))\b/i;
 export const COMMAND = new RegExp([CAL_ADD, ACTIVITY, WATCH, FILE_ASK, SKILL_SAVE, SKILL_RUN, SKILL_LIST, SKILL_DELETE, SKILL_SHOW, FACT, ABOUT_ME, FORGET, OPEN_PROFILE, BRIEF, NEXT, TOMORROW, REMEMBER, RECALL, BACK, CAREFUL_ON, CAREFUL_OFF, MIC_OFF, UNDO].map((r) => `(?:${r.source})`).join('|'), 'i');
+
+// Game mode (main/game.js): only acted on while a casual game is in front, so plain words are fine here.
+export const GAME = /^(?:please\s+)?(?:(?:follow|chase|go after|track)\s+(?:this|that|the|him|her|them|my friend)\b.*|stop (?:following|walking|moving|running)|(?:walk|run|move|go|keep (?:walking|going))\s+(?:forwards?|ahead|backwards?|back|left|right)\b.*|jump(?: again)?|keep walking|keep going)\W*$/i;

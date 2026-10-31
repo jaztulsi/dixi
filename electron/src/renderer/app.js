@@ -13,7 +13,7 @@ import { ParseCache } from './core/learn.js';
 import { normName } from './core/interpret.js';
 import { makeCatalog } from './core/catalog.js';
 import { normalizeURL } from './ui/tabs.js';
-import { HIVE, ABOUT_SCREEN, COMMAND, DESKTOP_WORDS } from './core/everywhere-words.js';
+import { HIVE, ABOUT_SCREEN, COMMAND, DESKTOP_WORDS, GAME } from './core/everywhere-words.js';
 
 const $ = (id) => document.getElementById(id);
 const fillIcons = (root = document) => root.querySelectorAll('[data-icon]').forEach((el) => { if (!el.firstChild || el.tagName === 'BUTTON') el.innerHTML = icons[el.dataset.icon] ?? ''; });
@@ -118,7 +118,7 @@ ew?.enabled().then(({ listening = true, phrases = [] } = {}) => {
   let mine = heard(phrases);
   ew.onCommands?.((list) => { mine = heard(list); });
   voice.everywhere = {
-    wants: (t) => Date.now() < ewArmed || HIVE.test(t) || COMMAND.test(t.trim()) || mine.some((re) => re.test(t)) || document.visibilityState === 'hidden' || (!document.hasFocus() && (Date.now() < ewUntil || ABOUT_SCREEN.test(t) || DESKTOP_WORDS.test(t.trim()))),
+    wants: (t) => Date.now() < ewArmed || HIVE.test(t) || COMMAND.test(t.trim()) || mine.some((re) => re.test(t)) || document.visibilityState === 'hidden' || (!document.hasFocus() && (Date.now() < ewUntil || ABOUT_SCREEN.test(t) || DESKTOP_WORDS.test(t.trim()) || GAME.test(t.trim()))),
     transcript: (t) => { if (Date.now() < ewArmed || !document.hasFocus()) ew.transcript(t); },
     run: (t, mode) => { ewArmed = 0; ewUntil = Date.now() + 30000; return ew.run(t, mode).catch(() => {}); },
     stop: () => ew.stop(),

@@ -71,6 +71,58 @@ export function key(combo, { repeat = 1, holdSecs = 0 } = {}) {
       if (down && A.hold) delay(A.hold);
     }`, { ...k, repeat: Math.max(1, Math.min(100, repeat)), hold: Math.min(5, holdSecs) }, 15000);
 }
+// ---- held keys (game mode): one long-lived helper posts key-down / key-up in a few ms, not a new
+// osascript per key. Every held key is tracked, so releaseAll() (stop, the kill key) lets go of all of them. ----
+const HOLDABLE = new Set(['w', 'a', 's', 'd', 'e', 'f', 'q', 'r', 'space', 'shift', 'left', 'right', 'up', 'down', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+const held = new Set();
+let pump = null;
+const PUMP = `ObjC.import('Foundation'); ObjC.import('CoreGraphics');
+  const fh = $.NSFileHandle.fileHandleWithStandardInput; let buf = '';
+  for (;;) {
+    const d = fh.availableData; if (Number(d.length) === 0) break;
+    buf += $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding).js;
+    for (let i; (i = buf.indexOf('\\n')) >= 0;) {
+      const [ud, code, flags] = buf.slice(0, i).split(' ').map(Number); buf = buf.slice(i + 1);
+      const e = $.CGEventCreateKeyboardEvent(null, code, ud === 1);
+      if (flags) $.CGEventSetFlags(e, flags);
+      $.CGEventPost(0, e);
+    }
+  }`;
+let spawnFn = null;   // tests swap the helper for a fake: setKeyPump((line) => …)
+export function setKeyPump(fn) { spawnFn = fn; pump = null; held.clear(); }
+async function post(down, name) {
+  const line = `${down ? 1 : 0} ${name === 'shift' ? 56 : KEYS[name]} 0`;
+  if (spawnFn) return spawnFn(line);
+  if (!pump || pump.exitCode != null || pump.killed) {
+    const { spawn } = await import('node:child_process');
+    pump = spawn('osascript', ['-l', 'JavaScript', '-e', PUMP], { stdio: ['pipe', 'ignore', 'ignore'] });
+    pump.on('error', () => { pump = null; });
+    pump.stdin.on('error', () => {});
+    pump.unref();
+  }
+  pump.stdin.write(`${line}\n`);
+}
+/** Holds a key down until keyUp / releaseAll. Only plain game keys (WASD, arrows, space, shift, e f q r, 1–9). */
+export async function keyDown(name) {
+  const k = String(name).toLowerCase();
+  if (!HOLDABLE.has(k)) throw new Error(`"${name}" can't be held`);
+  held.add(k);
+  return post(true, k);
+}
+export async function keyUp(name) {
+  const k = String(name).toLowerCase();
+  if (!HOLDABLE.has(k)) return;
+  held.delete(k);
+  return post(false, k);
+}
+/** Lets go of every held key. Safe any time, any number of times. */
+export async function releaseAll() {
+  const keys = [...held];
+  held.clear();
+  for (const k of keys) await post(false, k).catch(() => {});
+}
+export const heldKeys = () => [...held];
+
 /** Types text by pasting it (any language, emoji, any length), then puts your clipboard back. */
 export async function type(text) {
   const { clipboard } = await import('electron');   // loaded here so the unit tests can import this file under plain Node
