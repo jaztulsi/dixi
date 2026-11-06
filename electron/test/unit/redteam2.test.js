@@ -40,16 +40,17 @@ globalThis.__electron = new Proxy({
   systemPreferences: { isTrustedAccessibilityClient: () => true, getMediaAccessStatus: () => 'granted' },
   globalShortcut: { register: (k, fn) => { keys[k] = fn; return true; }, unregister: (k) => { released.push(k); } },
   app: { on: (ev, fn) => { appOn[ev] = fn; } },
+  shell: new Proxy({ openExternal: async (u) => { (globalThis.__external ??= []).push(u); } }, { get: (t, k) => t[k] ?? any() }),
 }, { get: (t, k) => (k in t ? t[k] : any()) });
 
 const OTHER = 4242;   // the pid of the app in front (not Dixi)
 let done = [];        // what really happened to the Mac: clicks, presses, typing
-function fakeMac({ front = OTHER, controls = [], at = null, press = 'ok', box = { role: 'AXTextArea', labels: [], pid: front }, found = { ok: false, why: "Couldn't find the TextEdit input." }, pasted = { ok: true, checked: true }, owner = '', named = [] } = {}) {
+function fakeMac({ front = OTHER, controls = [], at = null, press = 'ok', box = { role: 'AXTextArea', labels: [], pid: front }, found = { ok: false, why: "Couldn't find the TextEdit input." }, pasted = { ok: true, checked: true }, owner = '', named = [], app = { name: 'TextEdit', bundle: 'com.apple.TextEdit', pid: front }, tab = null } = {}) {
   done = [];
   const log = (what) => async (...a) => { done.push([what, ...a]); };
   globalThis.__input = new Proxy({
-    frontApp: async () => ({ name: 'TextEdit', bundle: 'com.apple.TextEdit', pid: front }),
-    browserTab: async () => null, enableAX: async () => {}, findControls: async () => named,
+    frontApp: async () => app,
+    browserTab: async () => tab, enableAX: async () => {}, findControls: async () => named,
     listControls: async () => controls, elementAt: async () => at, focused: async () => box,
     isEditable: (el) => /^AX(TextField|TextArea)$/.test(el?.role ?? ''), fieldHas: async () => ({ read: true, len: 0, has: false }),
     focusField: async () => found, procName: async () => owner, pasteChecked: async (t) => { done.push(['type', t]); return pasted; },
@@ -456,4 +457,31 @@ test('Phase 4: "send it" said out loud still stops before Send when sending is o
   await agentDoes([{ name: 'press', input: { ref: 1 } }], { controls: [{ ...SAVE, labels: ['Send'] }] }, 'send it to Alex');
   assert.ok(!done.some(([w]) => w === 'press' || w === 'click'), `pressed: ${JSON.stringify(done)}`);
   assert.equal(asked.length, 0, 'nothing asked');
+});
+
+test('B1: "ask Gemini …" while already on Gemini with its box focused: no new tab, no click, typed and sent', mac, async () => {
+  const CHROME = { name: 'Google Chrome', bundle: 'com.google.Chrome', pid: OTHER };
+  globalThis.__external = [];
+  await agentDoes([], { app: CHROME, tab: { url: 'https://gemini.google.com/app/abc', title: 'Gemini' }, found: { ok: true, how: 'focused' } }, 'ask gemini what is a ponytail');
+  assert.deepEqual(globalThis.__external, [], 'no new tab');
+  assert.ok(!done.some(([w]) => w === 'click' || w === 'press'), `clicked: ${JSON.stringify(done)}`);
+  assert.deepEqual(done.filter(([w]) => w === 'type'), [['type', 'what is a ponytail']]);
+  assert.ok(done.some(([w, k]) => w === 'key' && k === 'return'));
+  // On another site: the chat opens in a new tab (so the check above isn't vacuous).
+  await agentDoes([], { app: CHROME, tab: { url: 'https://news.ycombinator.com/', title: 'HN' }, found: { ok: true, how: 'focused' } }, 'ask gemini what is a ponytail');
+  assert.deepEqual(globalThis.__external, ['https://gemini.google.com/app']);
+});
+
+test('B1: adapters: app kind, site keys, same-site', async () => {
+  const { appKind, siteKey, sameSite } = await import('../../src/main/adapters.js');
+  assert.equal(appKind({ name: 'Google Chrome', url: 'https://gemini.google.com/app' }), 'chat');
+  assert.equal(appKind({ name: 'Google Chrome', url: 'https://example.com/' }), 'browser');
+  assert.equal(appKind({ name: 'Terminal' }), 'terminal');
+  assert.equal(appKind({ name: 'Finder' }), 'files');
+  assert.equal(appKind({ name: 'Weird App' }), 'app');
+  assert.equal(siteKey('www.youtube.com'.replace(/^www\./, '')), '/');
+  assert.equal(siteKey('m.youtube.com'), '/');
+  assert.equal(sameSite('https://gemini.google.com/app/x', 'https://gemini.google.com/app'), true);
+  assert.equal(sameSite('https://www.google.com/', 'https://gemini.google.com/app'), false);
+  assert.equal(sameSite('', 'https://gemini.google.com/app'), false);
 });

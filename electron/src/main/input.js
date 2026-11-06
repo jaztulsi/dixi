@@ -4,6 +4,8 @@
 
 import { execFile, execFileSync } from 'node:child_process';
 import { findApp } from './mac.js';
+import fs from 'node:fs';
+import { siteKey } from './adapters.js';
 
 // C3: nothing may stay pressed. `kids` are the osascript processes posting events right now; `held` is what they pressed
 // and haven't let go yet (id → JXA line that lets go). If a press is cut short (timeout, the kill switch, quit, a crash),
@@ -249,8 +251,14 @@ export const isEditable = (el) => Boolean(el) && EDITABLE.test(el.role ?? '');
 const BOX = [/\b(prompt|ask|message|chat|reply|write|type|compose)\b/i, /\b(search|query|comment|find)\b/i];
 const ADDRESS = /\b(address|url|location)\b/i;
 // Keys a site documents for "go to the box"; what worked on a site is tried first next time.
-const SITE_KEYS = { 'youtube.com': '/', 'github.com': '/', 'google.com': '/', 'chatgpt.com': 'shift+escape' };
-const learned = new Map();   // ponytail: per run of Dixi; save it to userData if relearning each run costs
+const learned = new Map();   // site → the way that worked ({ how, key }); saved by saveLearnedTo (B1: learn fast paths)
+let learnedFile = null;
+/** Keep what the ladder learns across launches (userData/fastpaths.json). */
+export function saveLearnedTo(file) {
+  learnedFile = file;
+  try { for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))) learned.set(k, v); } catch {}
+}
+const learn = (site, v) => { learned.set(site, v); if (learnedFile) try { fs.writeFileSync(learnedFile, JSON.stringify(Object.fromEntries(learned))); } catch {} };
 const siteOf = (where) => { try { return new URL(where).hostname.replace(/^www\./, ''); } catch { return String(where ?? ''); } };
 const nap = (ms) => new Promise((r) => setTimeout(r, ms));
 /** The cheapest way to a text box in the front window, checked after each: already in one (no click) → the
@@ -260,7 +268,7 @@ export async function focusField({ where = '', name = 'text', want = BOX, skip =
   const { now = focused, list = listControls, press = pressControl, enable = enableAX, send = key, front = frontApp, wait = nap } = d;
   const f0 = await now();
   if (!skip.length && isEditable(f0)) return { ok: true, how: 'focused', el: f0 };
-  const site = siteOf(where), seed = Object.entries(SITE_KEYS).find(([h]) => site === h || site.endsWith(`.${h}`))?.[1];
+  const site = siteOf(where), seed = siteKey(site);
   const landed = async () => { for (let i = 0; i < 4; i++) { const f = await now(); if (isEditable(f)) return f; await wait(80); } return null; };
   let empty = false;
   const ways = {
@@ -287,7 +295,7 @@ export async function focusField({ where = '', name = 'text', want = BOX, skip =
     const el = await ways[how]();
     if (el === undefined) continue;   // that way doesn't apply here: no try spent
     tries++;
-    if (el) { if (site) learned.set(site, { how, key: how === 'key' ? (learned.get(site)?.key ?? seed) : undefined }); return { ok: true, how, el }; }
+    if (el) { if (site) learn(site, { how, key: how === 'key' ? (learned.get(site)?.key ?? seed) : undefined }); return { ok: true, how, el }; }
   }
   return { ok: false, why: `Couldn't find the ${name} input.` };
 }

@@ -23,6 +23,7 @@ import { mark } from './timing.js';
 import { plan, split } from './plan.js';
 import { ENDPOINTS, chat, fastChat, prewarm } from './providers.js';
 import { plainError } from './tools.js';
+import { appKind, sameSite } from './adapters.js';
 import { makeAsk } from './ask.js';
 import { openIndex } from './index.js';
 import { indexFolder, watchFolder, indexActivity, addTurn } from './ingest.js';
@@ -294,6 +295,7 @@ export function setupEverywhere({ config, spend, here, userData, getMainWindow, 
   // (With the facts you said, memory.js. Both go in the user's message as data, never the system prompt.)
   const notesLine = (task = '') => { state.notes = state.notes.filter((n) => Date.now() - n.at < 4 * 3600000); return (state.notes.length ? `\nThe user asked you to remember (use it when relevant, e.g. to paste into another app): ${state.notes.map((n) => `[from ${n.app}${n.title ? `, “${n.title}”` : ''}] ${n.note}`).join(' | ')}` : '') + factsLine(mem, task); };
   const prefsFile = path.join(userData, 'everywhere.json');
+  input.saveLearnedTo?.(path.join(userData, 'fastpaths.json'));   // B1: fast paths that verified, kept across launches
   const prefs = (() => { try { return JSON.parse(fs.readFileSync(prefsFile, 'utf8')); } catch { return {}; } })();
   const savePrefs = () => { try { fs.writeFileSync(prefsFile, JSON.stringify(prefs)); } catch {} };
   if ('listening' in prefs) { delete prefs.listening; savePrefs(); }   // always-listening is gone: an old "on" never opens the mic again
@@ -393,8 +395,10 @@ export function setupEverywhere({ config, spend, here, userData, getMainWindow, 
   async function context() {
     const app = await input.frontApp();
     input.enableAX(app.pid);
-    const tab = app.name ? await input.browserTab(app.name) : null;
-    return { ...app, url: tab?.url ?? '', title: tab?.title ?? '' };
+    // B1: one parallel read of what's in front: the tab, and the focused element (role, label, is it a text box).
+    const [tab, field] = await Promise.all([app.name ? input.browserTab(app.name) : null, input.focused().catch(() => null)]);
+    const url = tab?.url ?? '';
+    return { ...app, url, title: tab?.title ?? '', field, kind: appKind({ name: app.name, url }) };
   }
   const screenDenied = () => systemPreferences.getMediaAccessStatus('screen') === 'denied';
   function needScreenPermission() {
@@ -1368,8 +1372,12 @@ export function setupEverywhere({ config, spend, here, userData, getMainWindow, 
       text = ask ? `${ask[0].toUpperCase()}${ask.slice(1)}:\n\n${body}` : body;
     }
     if (signal?.aborted) return { ok: false, error: 'Stopped' };
-    await shell.openExternal(url);
-    await pageStarted(url, { tab: async () => input.browserTab((await input.frontApp())?.name ?? ''), ms: 6000 });
+    // Already on that site (B1): use the tab in front; if its box has the cursor, rung 1 of the ladder types there, no click.
+    const here = await context().catch(() => ({}));
+    if (!sameSite(here.url, url)) {
+      await shell.openExternal(url);
+      await pageStarted(url, { tab: async () => input.browserTab((await input.frontApp())?.name ?? ''), ms: 6000 });
+    }
     // The site builds its box after the page loads: look for it (focused, then by name) for up to 8 s.
     let box = { ok: false };
     for (const until = Date.now() + 8000; !box.ok && Date.now() < until && !signal?.aborted; ) {
