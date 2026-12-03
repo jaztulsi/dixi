@@ -84,6 +84,18 @@ export function plannerBody(text, { app = '', apps = [], todo = [], today = new 
     messages: [{ role: 'user', content: user }], output_config: { format: { type: 'json_schema', schema: SCHEMA } } };
 }
 
+// The fast plan's gate, with no phrase rules. A model step passes only as a simple kind:
+// (a) an app by its exact installed name, (b) an https link or a web task (no scripts, no custom URL schemes),
+// (c) an answer whose words don't point at the screen. Anything else is left to Haiku.
+const SCREEN = /\b(this|that|these|those|here|screen|selected|selection)\b/i;
+export function simple(s, apps = []) {
+  if (s.app && !apps.includes(s.app)) return false;
+  if (s.do === 'open') return s.url ? /^https:\/\//i.test(s.url) : Boolean(s.app);
+  if (s.do === 'web') return !s.url || /^https:\/\//i.test(s.url);
+  if (s.do === 'answer') return !SCREEN.test(s.clause ?? '');
+  return false;
+}
+
 /** The same plan for a fast OpenAI-shape model (Groq, Cerebras): same prompt and schema, little reasoning. */
 export function fastBody(text, ctx) {
   const b = plannerBody(text, ctx);
@@ -234,29 +246,39 @@ export async function plan(text, ctx = {}, deps = {}) {
     return [...clauses.map((_, k) => instant[k] && { step: instant[k], span: spans[k] }), ...missed].filter(Boolean).concat(mine).sort((x, y) => x.span[0] - y.span[0]);
   };
   // Streamed: everything up to the newest checked step is final (later steps can only sit later), so it starts now.
-  let seen = 0, t = '';
+  let seen = 0, t = '', held = Boolean(deps.fast);   // held: Haiku's streamed steps wait while the fast try is still in
   const emit = (list, upto) => { for (; sent < upto; sent++) deps.onStep(list[sent].step, sent); };
-  const partial = deps.onStep && ((sofar) => {
-    t = sofar;
-    const raw = salvage(sofar);
+  const flush = () => {
+    const raw = salvage(t);
     if (raw.length <= seen) return;
     seen = raw.length;
     const list = merge(check(raw, text, opts));
     emit(list, list.findLastIndex((x) => x.mine) + 1);
-  });
-  // The fast model first (deps.fast: Groq or Cerebras, not streamed). Its plan is kept only when it's sure: every
-  // step checks out, every clause is planned, and none needs the screen agent. Otherwise Haiku plans as before.
+  };
+  const partial = deps.onStep && ((sofar) => { t = sofar; if (!held) flush(); });
+  // Race (deps.fast, e.g. Groq): the fast model and Haiku start together. The fast plan is used the moment it
+  // passes the gate (simple()); otherwise Haiku's is used when it lands, so the tail is never worse than Haiku
+  // alone. The loser is aborted.
+  const sure = (j) => {
+    let r;
+    try { const c = j.choices[0]; r = c.finish_reason !== 'length' && check(JSON.parse(c.message.content).steps, text, opts); } catch { return null; }
+    const list = r?.ok ? merge(r) : [];
+    return list.length && list.every((x) => (x.mine ? simple(x.step, opts.apps) : x.step.do !== 'computer')) ? { steps: list.map((x) => x.step), raw: r.steps } : null;
+  };
+  const either = (c) => (deps.signal ? AbortSignal.any([deps.signal, c.signal]) : c.signal);
+  const slow = new AbortController(), quick = new AbortController(), ask = { app: ctx.app, apps: opts.apps, todo };
+  const asked = (async () => deps.model(plannerBody(text, ask), deps.fast ? either(slow) : deps.signal, partial))();
   if (deps.fast) {
-    try {
-      const c = (await deps.fast(fastBody(text, { app: ctx.app, apps: opts.apps, todo }), deps.signal))?.choices?.[0];
-      const fast = c?.finish_reason === 'length' ? null : check(JSON.parse(c?.message?.content ?? '').steps, text, opts);
-      const steps = fast?.ok ? merge(fast).map((x) => x.step) : [];
-      if (steps.length && !steps.some((x) => x.do === 'computer')) return finish({ steps, source: 'model', planner: 'fast', ms: Math.round(now() - t0), raw: fast.steps });
-    } catch {}   // refused, timed out or not JSON: Haiku
+    const fast = (async () => sure(await deps.fast(fastBody(text, ask), either(quick))))().catch(() => null);
+    const first = await Promise.race([fast, asked.then(() => 'haiku', () => 'haiku')]);
+    if (first && first !== 'haiku') { slow.abort(); return finish({ steps: first.steps, source: 'model', planner: 'fast', ms: Math.round(now() - t0), raw: first.raw }); }
+    quick.abort();
+    held = false;
+    if (deps.onStep) flush();   // what Haiku streamed while the fast try was in
   }
   let cut, lost;
   try {
-    const j = await deps.model(plannerBody(text, { app: ctx.app, apps: opts.apps, todo }), deps.signal, partial);
+    const j = await asked;
     t = j?.content?.find((b) => b.type === 'text')?.text ?? t;
     cut = j?.stop_reason === 'max_tokens';
   } catch (err) {

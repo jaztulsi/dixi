@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { split, instantOf, check, plan, plannerBody, nearApps, siteOk, salvage, SYSTEM, fileChain } from '../../src/main/plan.js';
+import { split, instantOf, check, plan, plannerBody, nearApps, siteOk, salvage, SYSTEM, fileChain, simple } from '../../src/main/plan.js';
 
 const apps = ['Music', 'Notes', 'Messages', 'Safari', 'Calendar', 'Claude', 'Google Chrome', 'Reminders', 'Mail'];
 const commands = [{ id: 'a', phrase: 'my bank', action: 'website', target: 'chase.com', enabled: true }];
@@ -240,37 +240,58 @@ test('never asks: the planner has no "ask" step, its prompt forbids questions ba
   assert.ok(r.steps.every((s) => !['ask', 'clarify'].includes(s.do) && !/\?/.test(s.say ?? '')), JSON.stringify(r.steps));
 });
 
-// Phase 3: the fast planner (Groq/Cerebras) first; Haiku only when the fast plan isn't sure.
-test('fast planner: a sure plan is used as is and Haiku is never called; an unsure, failed or screen-agent plan goes to Haiku', async () => {
-  const said = 'remind me to call the dentist tomorrow at 9, then text Sam I am late';
-  const good = [{ do: 'script', clause: 'remind me to call the dentist tomorrow at 9', lang: 'applescript', code: 'tell application "Reminders" to make new reminder' },
-    { do: 'script', clause: 'text Sam I am late', lang: 'applescript', code: 'tell application "Messages" to send "I am late" to buddy "Sam"' }];
-  const fast = (steps, finish = 'stop') => async (body) => {
+// Phase 3: the fast planner (Groq) races Haiku; its plan wins only when it passes the gate (simple()).
+test('fast planner race: a plan that passes the gate wins and Haiku is aborted; a script, custom URL scheme, unknown app, screen answer, or Haiku landing first goes to Haiku', async () => {
+  const wait = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
+  const fastReply = (steps, ms = 5, finish = 'stop') => async (body, signal) => {
     assert.equal(body.messages[0].role, 'system');
-    assert.equal(body.response_format.json_schema.schema.required[0], 'steps');
+    await wait(ms);
+    if (signal.aborted) throw new Error('aborted');
     return { choices: [{ finish_reason: finish, message: { content: JSON.stringify({ steps }) } }] };
   };
-  let haiku = 0;
-  const model = async () => { haiku++; return { content: [{ type: 'text', text: JSON.stringify({ steps: good }) }] }; };
-  const run = (f) => plan(said, {}, { apps, home: '/Users/me', model, fast: f });
-
-  let r = await run(fast(good));
-  assert.equal(r.planner, 'fast'); assert.equal(haiku, 0);
-  assert.deepEqual(r.steps.map((s) => s.do), ['script', 'script']);
-  const unsure = {
-    'a clause never said': [good[0], { ...good[1], clause: 'email Bob the quarterly report' }],
-    'a clause left out': [good[0]],
-    'the screen agent': [good[0], { do: 'computer', clause: 'text Sam I am late' }],
-    'cut off': null,
+  const race = async (said, steps, { fastMs = 5, haikuMs = 60, haikuSteps = [{ do: 'computer', clause: said }], finish } = {}) => {
+    let haikuSignal = null;
+    const model = async (_b, signal) => { haikuSignal = signal; await wait(haikuMs); return { content: [{ type: 'text', text: JSON.stringify({ steps: haikuSteps }) }] }; };
+    const r = await plan(said, {}, { apps, home: '/Users/me', model, fast: steps instanceof Function ? steps : fastReply(steps, fastMs, finish) });
+    return { ...r, haikuAborted: haikuSignal?.aborted };
   };
-  for (const [why, steps] of Object.entries(unsure)) {
-    haiku = 0;
-    r = await run(steps ? fast(steps) : fast(good, 'length'));
-    assert.equal(haiku, 1, why); assert.equal(r.planner, undefined, why);
-    assert.deepEqual(r.steps.map((s) => s.do), ['script', 'script'], why);
+  // wins: a web task, an https link, an installed app by its exact name, a plain question
+  for (const [said, steps] of [
+    ['buy a bagel from Safeway', [{ do: 'web', clause: 'buy a bagel from Safeway', url: 'https://www.safeway.com/search?keywords=bagel' }]],
+    ['go to the New York Times website', [{ do: 'open', clause: 'go to the New York Times website', url: 'https://www.nytimes.com' }]],
+    ['show me my playlists', [{ do: 'open', clause: 'show me my playlists', app: 'Music' }]],
+    ['give me a pep talk', [{ do: 'answer', clause: 'give me a pep talk' }]],
+  ]) {
+    const r = await race(said, steps);
+    assert.equal(r.planner, 'fast', said); assert.equal(r.haikuAborted, true, `${said}: Haiku aborted`);
+    assert.deepEqual(r.steps.map((s) => s.do), steps.map((s) => s.do));
   }
-  for (const f of [async () => { throw new Error('HTTP 401'); }, async () => ({ choices: [{ message: { content: 'not json' } }] })]) {
-    haiku = 0; r = await run(f);
-    assert.equal(haiku, 1); assert.deepEqual(r.steps.map((s) => s.do), ['script', 'script']);
+  // Haiku: the gate says no, the reply is broken or cut off, or Haiku lands first
+  for (const [why, said, steps, o] of [
+    ['a script', 'remind me to call the dentist tomorrow', [{ do: 'script', clause: 'remind me to call the dentist tomorrow', lang: 'applescript', code: 'tell application "Reminders" to make new reminder' }]],
+    ['a custom URL scheme', 'find lo-fi beats for studying', [{ do: 'open', clause: 'find lo-fi beats for studying', url: 'music://search?term=lo-fi%20beats' }]],
+    ['an app name not installed', 'show me my playlists', [{ do: 'open', clause: 'show me my playlists', app: 'Apple Music' }]],
+    ['a world answer about the screen', "what's on my screen", [{ do: 'answer', clause: "what's on my screen" }]],
+    ['a clause never said', 'buy a bagel from Safeway', [{ do: 'web', clause: 'email Bob the quarterly report' }]],
+    ['cut off', 'buy a bagel from Safeway', [{ do: 'web', clause: 'buy a bagel from Safeway' }], { finish: 'length' }],
+    ['Haiku first', 'buy a bagel from Safeway', [{ do: 'web', clause: 'buy a bagel from Safeway' }], { fastMs: 80, haikuMs: 5 }],
+    ['refused', 'buy a bagel from Safeway', async () => { throw new Error('HTTP 401'); }],
+  ]) {
+    const r = await race(said, steps, o);
+    assert.equal(r.planner, undefined, why); assert.equal(r.source, 'model', why); assert.equal(r.haikuAborted, false, why);
   }
+  assert.equal(simple({ do: 'open', url: 'whatsapp://send?text=hi' }, apps), false);
+  assert.equal(simple({ do: 'answer', clause: 'what does this button do' }, apps), false);
+});
+
+test('fast planner race: Haiku\'s streamed steps are held while the fast try is in, then start once each, in order', async () => {
+  const said = 'remind me to call the dentist tomorrow';
+  const step = { do: 'script', clause: said, lang: 'applescript', code: 'tell application "Reminders" to make new reminder' };
+  const text = JSON.stringify({ steps: [step] });
+  const started = [];
+  const model = async (_b, _s, partial) => { partial(text); await new Promise((r) => setTimeout(r, 30)); return { content: [{ type: 'text', text }] }; };
+  const fast = async () => { await new Promise((r) => setTimeout(r, 10)); assert.deepEqual(started, [], 'nothing started while the fast try is in'); return { choices: [{ message: { content: text } }] }; };
+  const r = await plan(said, {}, { apps, home: '/Users/me', model, fast, onStep: (s) => started.push(s.do) });
+  assert.equal(r.planner, undefined, 'a script goes to Haiku');
+  assert.deepEqual(started, ['script'], 'Haiku\'s step started once');
 });
